@@ -89,3 +89,18 @@ def test_write_batch(tmp_path):
     assert path.name == "orders-00001.jsonl"
     lines = path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line) for line in lines] == batch.events
+
+
+def test_cart_edits_move_the_total_in_line_with_the_item_count():
+    src = OrdersSource(seed=2)
+    edits = []
+    for _ in range(4):
+        for e in src.next_batch().events:
+            if e["op"] == "u" and e["before"]["item_count"] != e["after"]["item_count"]:
+                edits.append(e)
+    assert edits
+    for e in edits:
+        b, a = e["before"], e["after"]
+        per_item_before = float(b["order_total"]) / b["item_count"]
+        per_item_after = float(a["order_total"]) / a["item_count"]
+        assert abs(per_item_before - per_item_after) < 0.01

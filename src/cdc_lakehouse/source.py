@@ -44,7 +44,7 @@ class OrdersSource:
     def __init__(
         self,
         seed: int = 11,
-        start: datetime = datetime(2026, 11, 30, 5, 47, tzinfo=UTC),
+        start: datetime = datetime(2026, 11, 30, 5, 58, 48, tzinfo=UTC),
         batch_hours: float = 3.0,
         changes_per_batch: int = 150,
         coupon_from_batch: int = 5,
@@ -109,8 +109,15 @@ class OrdersSource:
 
     def _edit_cart(self, order_id: int) -> dict:
         before = self.rows[order_id]
-        items = max(1, before["item_count"] + self._rng.choice((-1, 1, 2)))
-        after = self._touch(before, item_count=items, order_total=self._total(items))
+        old_items = before["item_count"]
+        items = max(1, old_items + self._rng.choice((-1, 1, 2)))
+        if items == old_items:
+            items += 1
+        # keep the average item price, so the total moves by roughly what was added or removed
+        old_cents = int(before["order_total"].replace(".", ""))
+        cents = round(old_cents * items / old_items)
+        total = f"{cents // 100}.{cents % 100:02d}"
+        after = self._touch(before, item_count=items, order_total=total)
         return self._event("u", before, after)
 
     def _advance(self, order_id: int) -> dict:

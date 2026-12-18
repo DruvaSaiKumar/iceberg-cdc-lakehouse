@@ -11,12 +11,15 @@ and Flink write; PyIceberg 0.12 reads them but doesn't write them.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
+import duckdb
 import pyarrow as pa
+from pyiceberg.expressions import AlwaysFalse, In
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.types import (
@@ -30,6 +33,8 @@ from pyiceberg.types import (
     StringType,
     TimestamptzType,
 )
+
+from cdc_lakehouse import wap
 
 LAST_APPLIED = "cdc.last-applied-batch"
 HIGH_WATER_LSN = "cdc.high-water-lsn"
@@ -191,3 +196,131 @@ def _coerce(value, f: NestedField):
     except (TypeError, ValueError, InvalidOperation) as exc:
         raise SchemaDrift(f"{f.name}={value!r} doesn't fit {kind}") from exc
     raise SchemaDrift(f"no conversion for {f.name} ({kind})")
+
+
+STATUSES = ("PLACED", "PAID", "SHIPPED", "DELIVERED", "CANCELLED")
+# Where an order can get to from each status. Several steps can happen inside one batch, so
+# PLACED -> SHIPPED is fine; DELIVERED -> PAID never is.
+REACHABLE = {
+    "PLACED": {"PAID", "SHIPPED", "DELIVERED", "CANCELLED"},
+    "PAID": {"SHIPPED", "DELIVERED", "CANCELLED"},
+    "SHIPPED": {"DELIVERED"},
+    "DELIVERED": set(),
+    "CANCELLED": set(),
+}
+
+
+@dataclass
+class Staged:
+    batch_id: int
+    branch: str
+    base_snapshot_id: int
+    head_snapshot_id: int
+    keys: list[int]
+    inserted: int
+    updated: int
+    deleted: int
+    expected_rows: int
+    before: pa.Table  # main's (order_id, status) for every touched order
+
+
+def stage(table: Table, collapsed: Collapsed, batch_id: int) -> Staged:
+    branch = wap.branch_name(batch_id)
+    base = wap.open_branch(table, branch)
+    keys = collapsed.keys
+
+    before = table.scan(
+        snapshot_id=base,
+        row_filter=In("order_id", keys) if keys else AlwaysFalse(),
+        selected_fields=("order_id", "status"),
+    ).to_arrow()
+    existing = set(before["order_id"].to_pylist())
+    inserted = len(collapsed.upserts.keys() - existing)
+    deleted = len(collapsed.deletes.keys() & existing)
+
+    if keys:
+        with warnings.catch_warnings():
+            # PyIceberg warns when the delete half of the overwrite matches nothing, which is
+            # just what happens when every order in the batch is new.
+            warnings.filterwarnings("ignore", "Delete operation did not match any records")
+            table.overwrite(
+                to_arrow(collapsed, table.schema(), batch_id),
+                overwrite_filter=In("order_id", keys),
+                snapshot_properties={"cdc.batch-id": str(batch_id)},
+                branch=branch,
+            )
+    total_before = int(table.snapshot_by_id(base).summary["total-records"])
+    return Staged(
+        batch_id=batch_id,
+        branch=branch,
+        base_snapshot_id=base,
+        head_snapshot_id=table.refs()[branch].snapshot_id,
+        keys=keys,
+        inserted=inserted,
+        updated=len(collapsed.upserts.keys() & existing),
+        deleted=deleted,
+        expected_rows=total_before + inserted - deleted,
+        before=before,
+    )
+
+
+# Rows the batch didn't touch are the same files main already had, and main passed these checks
+# when it was published, so only the touched orders need looking at.
+CHECKS = (
+    (
+        "orders appear more than once",
+        "select count(*) from (select order_id from staged group by 1 having count(*) > 1)",
+    ),
+    ("rows have no customer_id", "select count(*) from staged where customer_id is null"),
+    ("rows have no order_ts", "select count(*) from staged where order_ts is null"),
+    (
+        "rows have an unknown status",
+        f"select count(*) from staged where status is null or status not in {STATUSES}",
+    ),
+    (
+        "rows have a missing or negative order_total",
+        "select count(*) from staged where order_total is null or order_total < 0",
+    ),
+    (
+        "rows have item_count below 1",
+        "select count(*) from staged where item_count is null or item_count < 1",
+    ),
+    (
+        "rows were updated before the order was placed",
+        "select count(*) from staged where updated_at < order_ts",
+    ),
+)
+
+
+def audit(table: Table, staged: Staged) -> list[str]:
+    """Checks against the audit branch. Returns a list of problems; empty means publish."""
+    problems = []
+    head = table.snapshot_by_id(staged.head_snapshot_id)
+    total = int(head.summary["total-records"])
+    if total != staged.expected_rows:
+        problems.append(
+            f"branch has {total} rows, expected {staged.expected_rows} "
+            f"(+{staged.inserted} new, -{staged.deleted} deleted)"
+        )
+    if not staged.keys:
+        return problems
+
+    after = table.scan(
+        snapshot_id=staged.head_snapshot_id, row_filter=In("order_id", staged.keys)
+    ).to_arrow()
+    con = duckdb.connect()
+    con.register("staged", after)
+    con.register("main_rows", staged.before)
+    for label, sql in CHECKS:
+        count = con.execute(sql).fetchone()[0]
+        if count:
+            problems.append(f"{count} {label}")
+
+    moves = con.execute(
+        "select m.status, s.status, count(*) from main_rows m join staged s using (order_id) "
+        "where m.status <> s.status group by all"
+    ).fetchall()
+    backwards = [(old, new, n) for old, new, n in moves if new not in REACHABLE.get(old, set())]
+    for old, new, n in backwards:
+        problems.append(f"{n} orders went from {old} to {new}")
+    return problems

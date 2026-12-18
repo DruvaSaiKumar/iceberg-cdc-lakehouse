@@ -154,6 +154,46 @@ job:
    through the pipeline on top of the files Spark rewrote, checking silver against the source
    again.
 
+From the CI log (warnings and Spark progress bars left out):
+
+```
+== compaction (rewrite_data_files)
+bronze.order_changes before: 9 data files (spec 0: 5, spec 1: 4), 10 snapshots
+bronze.order_changes: rewrote 9 files into 3
+silver.orders before: 10 data files (spec 0: 10), 18 snapshots
+silver.orders: rewrote 10 files into 2
+gold.daily_sales: rewrote 0 files into 0
+
+== expire snapshots, keeping the current one and anything tagged
+bronze.order_changes: deleted 10 data files, 10 manifests, 10 manifest lists
+silver.orders: deleted 33 data files, 23 manifests, 17 manifest lists
+gold.daily_sales: deleted 7 data files, 13 manifests, 13 manifest lists
+
+== orphan files older than two days (dry run first)
+  would delete file:/home/runner/work/.../silver/orders/data/order_ts_month=2026-12/00000-0-crashed-writer.parquet
+ok: dry run finds only the planted file
+ok: orphan file deleted
+
+== PyIceberg after Spark's maintenance
+ok: bronze.order_changes: same rows as before; now 3 data files (spec 1: 3), 1 snapshots
+ok: silver.orders: same rows as before; now 2 data files (spec 0: 2), 2 snapshots
+ok: gold.daily_sales: same rows as before; now 2 data files (spec 0: 2), 2 snapshots
+ok: tag close-2026-11 still readable
+
+== one more batch through the pipeline, on top of Spark's files
+batch 9: 156 events landed, 3 replayed and 3 duplicate skipped -> 55 new, 74 updated, 5 deleted; silver has 518 rows
+ok: silver matches the source after batch 9 (518 orders)
+```
+
+Compaction also finished bronze's partition change. `rewrite_data_files` writes into the
+table's current spec, so the five monthly files from before the switch came out daily. The
+33 data files deleted by expiry in silver include the ones from batch 4's failed attempt, which
+no branch referenced any more.
+
+Spark refuses `remove_orphan_files` with a cutoff under 24 hours, because a younger file could
+belong to a write that hasn't committed yet. So the planted file is backdated three days and
+the cutoff is two days.
+
 ## Tests
 
 71 tests, `pytest -q`, about a minute. The ones doing the most work:

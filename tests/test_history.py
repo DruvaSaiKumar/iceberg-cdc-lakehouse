@@ -4,9 +4,9 @@ import pytest
 
 from cdc_lakehouse import history
 from cdc_lakehouse.pipeline import AuditFailed, run
+from cdc_lakehouse.reconcile import silver_rows, source_rows
 from cdc_lakehouse.source import OrdersSource, without_column, write_batch
 from cdc_lakehouse.tables import SILVER
-from tests.helpers import normalize_truth, silver_state
 
 
 @pytest.fixture
@@ -16,7 +16,7 @@ def lake(catalog, tmp_path):
     truth = {}
     for batch_id in range(1, 7):
         write_batch(src.next_batch(), tmp_path / "landing")
-        truth[batch_id] = normalize_truth(src.state())
+        truth[batch_id] = source_rows(src.state())
     run(catalog, tmp_path / "landing")
     return catalog, truth, src, tmp_path / "landing"
 
@@ -26,7 +26,7 @@ def test_time_travel_to_any_batch_gives_the_table_as_it_was(lake):
     table = catalog.load_table(SILVER)
     for batch_id in (1, 3, 6):
         snap = history.as_of_batch(table, batch_id)
-        assert silver_state(table, snap.snapshot_id) == truth[batch_id]
+        assert silver_rows(table, snap.snapshot_id) == truth[batch_id]
 
 
 def test_old_snapshots_are_read_with_the_schema_they_were_written_with(lake):
@@ -67,7 +67,7 @@ def test_a_batch_that_failed_audit_never_shows_up_on_main(lake):
     assert [history.batch_of(s) for s in history.main_history(table)][-1] == 6
     with pytest.raises(LookupError, match="batch 7 hasn't been published"):
         history.as_of_batch(table, 7)
-    assert silver_state(table) == truth[6]
+    assert silver_rows(table) == truth[6]
 
 
 def test_diff_matches_what_changed_in_the_source(lake):
@@ -96,8 +96,8 @@ def test_a_tag_keeps_its_snapshot_through_expiry(lake):
     remaining = {s.snapshot_id for s in table.snapshots()}
     assert remaining == {tagged.snapshot_id, table.current_snapshot().snapshot_id}
     snap = table.snapshot_by_name("close-test")
-    assert silver_state(table, snap.snapshot_id) == truth[2]
-    assert silver_state(table) == truth[6]
+    assert silver_rows(table, snap.snapshot_id) == truth[2]
+    assert silver_rows(table) == truth[6]
 
 
 def test_log_and_diff_commands(lake, capsys):

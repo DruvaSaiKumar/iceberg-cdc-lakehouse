@@ -47,14 +47,14 @@ class BatchReport:
     new_columns: list[str] = field(default_factory=list)
 
     def __str__(self) -> str:
-        landed = f"landed {self.landed}" if self.landed else "already in bronze"
+        landed = f"{self.landed} events landed" if self.landed else "already in bronze"
         line = (
-            f"batch {self.batch_id}: {landed}, skipped {self.replayed} replayed + "
-            f"{self.duplicates} duplicate -> +{self.inserted} new, {self.updated} updated, "
-            f"-{self.deleted} deleted; silver has {self.rows} rows"
+            f"batch {self.batch_id}: {landed}, {self.replayed} replayed and {self.duplicates} "
+            f"duplicate skipped -> {self.inserted} new, {self.updated} updated, "
+            f"{self.deleted} deleted; silver has {self.rows} rows"
         )
         if self.new_columns:
-            line += f"; new column(s) {', '.join(self.new_columns)}"
+            line += f"; new column {', '.join(self.new_columns)}"
         return line
 
 

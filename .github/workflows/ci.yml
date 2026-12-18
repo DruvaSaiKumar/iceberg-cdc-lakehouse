@@ -47,4 +47,4 @@ jobs:
       - name: Build the tables with the Python pipeline
         run: python -m scripts.run_demo
       - name: Compact, expire and clean up with Spark, then read back with PyIceberg
-        run: python jobs/spark_maintenance.py --lake data/lake
+        run: python -u jobs/spark_maintenance.py --lake data/lake

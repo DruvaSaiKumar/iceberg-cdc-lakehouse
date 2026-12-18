@@ -14,6 +14,7 @@ This only runs in CI (.github/workflows/ci.yml). I haven't got Spark running on 
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -125,10 +126,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{GOLD} version as of '{TAG}' matches",
     )
 
-    print("\n== a data file nobody committed, as if a writer died mid-write")
+    print("\n== a data file nobody committed, left by a writer that died three days ago")
     some_file = catalog.load_table(SILVER).inspect.files().to_pylist()[0]["file_path"]
     orphan = local_path(some_file).with_name("00000-0-crashed-writer.parquet")
     shutil.copy(local_path(some_file), orphan)
+    three_days_ago = (datetime.now(UTC) - timedelta(days=3)).timestamp()
+    os.utime(orphan, (three_days_ago, three_days_ago))
     print(f"wrote {orphan}")
 
     print("\n== compaction (rewrite_data_files)")
@@ -136,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{name} before: {file_counts(catalog, name)}")
         result = spark.sql(
             f"call {CATALOG_NAME}.system.rewrite_data_files("
-            f"table => '{name}', options => map('min-input-files', '2'))"
+            f"table => '{CATALOG_NAME}.{name}', options => map('min-input-files', '2'))"
         ).first()
         print(
             f"{name}: rewrote {result.rewritten_data_files_count} files into "
@@ -147,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     cutoff = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
     for name in TABLES:
         result = spark.sql(
-            f"call {CATALOG_NAME}.system.expire_snapshots(table => '{name}', "
+            f"call {CATALOG_NAME}.system.expire_snapshots(table => '{CATALOG_NAME}.{name}', "
             f"older_than => timestamp '{cutoff}', retain_last => 1)"
         ).first()
         print(
@@ -156,11 +159,12 @@ def main(argv: list[str] | None = None) -> int:
             f"{result.deleted_manifest_lists_count} manifest lists"
         )
 
-    print("\n== orphan files (dry run first)")
-    later = (datetime.now(UTC) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+    print("\n== orphan files older than two days (dry run first)")
+    # Spark won't go below 24 hours: a younger file could belong to a write still in progress.
+    two_days_ago = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
     orphan_sql = (
-        f"call {CATALOG_NAME}.system.remove_orphan_files(table => '{SILVER}', "
-        f"older_than => timestamp '{later}'{{}})"
+        f"call {CATALOG_NAME}.system.remove_orphan_files(table => '{CATALOG_NAME}.{SILVER}', "
+        f"older_than => timestamp '{two_days_ago}'{{}})"
     )
     found = [r[0] for r in spark.sql(orphan_sql.format(", dry_run => true")).collect()]
     for location in found:
